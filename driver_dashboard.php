@@ -1,3 +1,129 @@
+<?php
+session_start();
+require_once __DIR__ . '/db_connect.php';
+
+// Shared database state endpoint for Rider and Driver dashboards.
+if (isset($_GET['action']) && $_GET['action'] === 'state') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    if (!isset($_SESSION['user_id']) || !in_array($_SESSION['user_role'] ?? '', ['rider', 'driver'], true)) {
+        http_response_code(401); echo json_encode(['ok'=>false, 'message'=>'Please log in again.']); exit;
+    }
+    try {
+        $conn->query("CREATE TABLE IF NOT EXISTS sabay_app_state (
+            state_id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+            state_json LONGTEXT NOT NULL,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            $payload = json_decode(file_get_contents('php://input'), true);
+            if (!is_array($payload) || !isset($payload['state']) || !is_array($payload['state'])) {
+                http_response_code(400); echo json_encode(['ok'=>false, 'message'=>'Invalid state data.']); exit;
+            }
+            $conn->begin_transaction();
+            $conn->query("INSERT IGNORE INTO sabay_app_state (state_id, state_json) VALUES (1, '{}')");
+            $result = $conn->query("SELECT state_json FROM sabay_app_state WHERE state_id=1 FOR UPDATE");
+            if (!$result) throw new RuntimeException('Unable to load shared state.');
+            $row = $result->fetch_assoc();
+            $current = json_decode($row['state_json'] ?? '{}', true);
+            if (!is_array($current)) $current = [];
+            $incoming = $payload['state'];
+            // Merge messages without duplicates and honor delete tombstones from either session.
+            $oldMessages = is_array($current['messages'] ?? null) ? $current['messages'] : [];
+            $newMessages = is_array($incoming['messages'] ?? null) ? $incoming['messages'] : [];
+            $deletedIds = array_values(array_unique(array_map('strval', array_merge(
+                is_array($current['deleted_message_ids'] ?? null) ? $current['deleted_message_ids'] : [],
+                is_array($incoming['deleted_message_ids'] ?? null) ? $incoming['deleted_message_ids'] : []
+            ))));
+            $incoming['deleted_message_ids'] = $deletedIds;
+            // Keep chat and notification deletions durable when either dashboard saves an older snapshot.
+            foreach (['deleted_conversation_ids', 'deleted_notification_ids'] as $deleteKey) {
+                $currentIds = is_array($current[$deleteKey] ?? null) ? $current[$deleteKey] : [];
+                $incomingIds = is_array($incoming[$deleteKey] ?? null) ? $incoming[$deleteKey] : [];
+                $incoming[$deleteKey] = array_values(array_unique(array_map('strval', array_merge($currentIds, $incomingIds))));
+            }
+            $messageMap = [];
+            foreach (array_merge($oldMessages, $newMessages) as $message) {
+                if (!is_array($message)) continue;
+                $messageKey = !empty($message['message_id'])
+                    ? (string)$message['message_id']
+                    : 'legacy-' . (string)($message['id'] ?? '') . '-' . (string)($message['from'] ?? '') . '-' . (string)($message['date'] ?? '');
+                if ($messageKey === 'legacy---' || in_array($messageKey, $deletedIds, true)) continue;
+                $messageMap[$messageKey] = $message;
+            }
+            $incoming['messages'] = array_values($messageMap);
+            usort($incoming['messages'], function ($a, $b) {
+                return strcmp((string)($a['date'] ?? ''), (string)($b['date'] ?? ''));
+            });
+            // Merge bookings by ID so an older browser cannot downgrade an accepted/ongoing ride.
+            $oldBookings = is_array($current['bookings'] ?? null) ? $current['bookings'] : [];
+            $newBookings = is_array($incoming['bookings'] ?? null) ? $incoming['bookings'] : [];
+            $merged = [];
+            foreach ($oldBookings as $b) if (is_array($b) && isset($b['id'])) $merged[(string)$b['id']] = $b;
+            $rank = ['Pending'=>1, 'Accepted'=>2, 'Ongoing'=>3, 'Completed'=>4, 'Cancelled'=>5];
+            foreach ($newBookings as $b) {
+                if (!is_array($b) || !isset($b['id'])) continue;
+                $k = (string)$b['id'];
+                if (!isset($merged[$k])) { $merged[$k] = $b; continue; }
+                $old = $merged[$k]; $oldStatus = $old['status'] ?? 'Pending'; $newStatus = $b['status'] ?? $oldStatus;
+                $oldRank = $rank[$oldStatus] ?? 0; $newRank = $rank[$newStatus] ?? 0;
+                // Only a driver-issued release marker may move an accepted ride back to Pending.
+                $explicitRelease = $newStatus === 'Pending'
+                    && isset($b['released_at'])
+                    && (int)$b['released_at'] > (int)($old['released_at'] ?? 0);
+                if ($explicitRelease) {
+                    $merged[$k] = array_merge($old, $b);
+                    $merged[$k]['status'] = 'Pending';
+                    unset(
+                        $merged[$k]['driver'], $merged[$k]['driver_id'], $merged[$k]['driver_name'],
+                        $merged[$k]['driver_plate'], $merged[$k]['driver_phone'],
+                        $merged[$k]['since'], $merged[$k]['navSent']
+                    );
+                } else {
+                    if ($newRank >= $oldRank) $merged[$k] = array_merge($old, $b);
+                    else $merged[$k] = array_merge($b, $old);
+                    // Do not let an ordinary stale Pending snapshot erase an assigned driver.
+                    if ($oldRank >= 2 && $newRank < 2) {
+                        $merged[$k]['driver'] = $old['driver'] ?? null;
+                        $merged[$k]['driver_id'] = $old['driver_id'] ?? null;
+                        $merged[$k]['driver_name'] = $old['driver_name'] ?? null;
+                        $merged[$k]['driver_plate'] = $old['driver_plate'] ?? null;
+                        $merged[$k]['driver_phone'] = $old['driver_phone'] ?? null;
+                    }
+                }
+            }
+            $incoming['bookings'] = array_values($merged);
+            foreach ($incoming as $key => $value) {
+                if ($key !== 'bookings') $current[$key] = $value;
+            }
+            $current['bookings'] = $incoming['bookings'];
+            $json = json_encode($current, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($json === false) throw new RuntimeException('Unable to encode state.');
+            $stmt = $conn->prepare("UPDATE sabay_app_state SET state_json=? WHERE state_id=1");
+            if (!$stmt) throw new RuntimeException('Unable to prepare save query.');
+            $stmt->bind_param('s', $json);
+            if (!$stmt->execute()) throw new RuntimeException('Unable to save state.');
+            $stmt->close(); $conn->commit();
+            echo json_encode(['ok'=>true]); exit;
+        }
+        if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+            $result = $conn->query("SELECT state_json FROM sabay_app_state WHERE state_id=1 LIMIT 1");
+            if (!$result) throw new RuntimeException('Unable to load state.');
+            $row = $result->fetch_assoc(); $state = $row ? json_decode($row['state_json'], true) : null;
+            echo json_encode(['ok'=>true, 'state'=>is_array($state) ? $state : null]); exit;
+        }
+        http_response_code(405); echo json_encode(['ok'=>false, 'message'=>'Method not allowed.']); exit;
+    } catch (Throwable $e) {
+        if ($conn->errno === 0) { /* no-op */ }
+        try { $conn->rollback(); } catch (Throwable $ignored) {}
+        http_response_code(500); echo json_encode(['ok'=>false, 'message'=>'Database operation failed. Check db_connect.php and the sabay_db database.']); exit;
+    }
+}
+
+if (!isset($_SESSION['user_id']) || ($_SESSION['user_role'] ?? '') !== 'driver') {
+    header('Location: index.php'); exit;
+}
+?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -142,7 +268,9 @@ button{font:inherit}
 .seg .sd{position:absolute;top:10px;right:20px;width:10px;height:10px;border-radius:50%;background:var(--bad)}
 .seg .sd[hidden]{display:none}
 #mlist{padding:10px 14px calc(120px + env(safe-area-inset-bottom,0px))}
-.mrow{display:flex;gap:14px;align-items:center;padding:14px 6px;cursor:pointer;border-radius:18px}
+.mrow{display:flex;gap:12px;align-items:center;padding:14px 6px;cursor:pointer;border-radius:18px;min-width:0}.mrow .mtx{min-width:0;flex:1}
+.item-delete{display:inline-flex!important;align-items:center;justify-content:center;min-width:66px;min-height:38px;border:1px solid #fecaca;border-radius:10px;background:#fff0f0;color:#b91c1c;padding:8px 10px;font-size:12px;font-weight:800;cursor:pointer;flex:none;position:relative;z-index:2;pointer-events:auto}
+.item-delete:active{background:#ffdede;transform:scale(.97)}
 .mrow:active{background:var(--bg)}
 .mic{width:56px;height:56px;border-radius:50%;background:#E6F4FD;color:var(--deep);display:grid;place-items:center;flex:none;font-weight:800;font-size:20px}
 .mic svg{width:26px;height:26px;fill:currentColor}
@@ -162,6 +290,9 @@ button{font:inherit}
 .chead b{display:block;font-size:17px}
 .chead small{color:var(--muted);font-size:12.5px;font-weight:600}
 .chat{display:flex;flex-direction:column;gap:8px;overflow-y:auto;padding:16px 14px;min-height:calc(100dvh - 240px)}
+.chat-delete{display:block;margin:5px 0 0 auto;padding:3px 8px;border:0;border-radius:6px;background:transparent;color:#dc2626;font-size:11px;font-weight:700;cursor:pointer}
+.chat-delete:active{background:#fee2e2}
+
 .bubble{max-width:82%;padding:10px 14px;border-radius:18px 18px 18px 6px;font-size:15px;word-break:break-word;background:#EAF3FA;align-self:flex-start}
 .bubble.me{align-self:flex-end;background:var(--navy);color:#fff;border-radius:18px 18px 6px 18px}
 .bubble small{display:block;font-size:11px;opacity:.7;margin-top:3px}
@@ -214,7 +345,7 @@ button{font:inherit}
   <div class="topbar">
     <div class="chipbox"><div class="av" id="av">K</div><div><small id="greet"></small><b id="dname"></b></div></div>
     <div class="earn"><small>Earned today</small><b id="s-earn">₱0</b></div>
-    <a class="round" href="rider_dashboard.html" aria-label="Open rider app" title="Rider app"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
+    <a class="round" href="rider_dashboard.php" aria-label="Open rider app" title="Rider app"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
   </div>
   <button type="button" class="round mapbtn" id="locate" aria-label="Center on my location"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="8"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
 
@@ -241,6 +372,9 @@ button{font:inherit}
   <div class="mhead">
     <h1>Messages</h1>
     <button type="button" class="trash" id="clearN" aria-label="Clear notifications" hidden>
+      <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>
+    </button>
+    <button type="button" class="trash" id="clearChats" aria-label="Delete all chats" title="Delete all chats" hidden>
       <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>
     </button>
   </div>
@@ -291,6 +425,7 @@ button{font:inherit}
       <div class="field"><small>Email</small><div id="a-email"></div></div>
       <div class="field"><small>Mobile number</small><div id="a-contact"></div></div>
       <button type="button" class="btn" style="width:100%;margin-top:8px" data-act="editprofile">Edit profile</button>
+      <a class="btn ghost" style="width:100%;margin-top:8px;text-align:center" href="logout.php">Log out</a>
     </div>
     <form class="panel form-grid" id="accForm" novalidate hidden>
       <h3>Edit profile</h3>
@@ -316,14 +451,17 @@ button{font:inherit}
 </div>
 
 <script>
+window.SABAY_USER = <?= json_encode(['id'=>(int)$_SESSION['user_id'],'full_name'=>$_SESSION['user_name'] ?? '', 'email'=>$_SESSION['user_email'] ?? '', 'phone'=>$_SESSION['user_phone'] ?? '', 'role'=>$_SESSION['user_role']], JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?>;
+</script>
+<script>
 const KEY = "sabay_app_v1";      /* shared with rider app */
 const DKEY = "sabay_driver_v1";
 const PKEY = "sabay_driver_profile";   /* read by the rider app (name, plate, photo) */
-const ME = { id: "drv-ramon", name: "Kuya Ramon", plate: "ABC 123", email: "ramon@example.com", contact: "0918 765 4321", photo: "" };
-try { Object.assign(ME, JSON.parse(localStorage.getItem(PKEY)) || {}); ME.id = "drv-ramon"; } catch (e) {}
+const ME = { id: String(window.SABAY_USER?.id || "driver"), name: window.SABAY_USER?.full_name || "Driver", plate: "", email: window.SABAY_USER?.email || "", contact: window.SABAY_USER?.phone || "", photo: "" };
+try { Object.assign(ME, JSON.parse(localStorage.getItem(PKEY)) || {}); ME.id = String(window.SABAY_USER?.id || ME.id); ME.name = window.SABAY_USER?.full_name || ME.name; ME.email = window.SABAY_USER?.email || ME.email; ME.contact = window.SABAY_USER?.phone || ME.contact; } catch (e) {}
 const saveProfile = () => { try { localStorage.setItem(PKEY, JSON.stringify(ME)); } catch (e) {} };
 let editing = false;
-const empty = () => ({ bookings: [], places: [], messages: [], payments: [], receipts: {} });
+const empty = () => ({ bookings: [], places: [], messages: [], payments: [], receipts: {}, deleted_message_ids: [], deleted_conversation_ids: [], deleted_notification_ids: [] });
 const load = () => {
   try {
     const s = JSON.parse(localStorage.getItem(KEY));
@@ -346,9 +484,13 @@ const fmt = s => new Date(s).toLocaleString("en-PH", { month: "short", day: "num
 const shortD = s => new Date(s).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 const nextId = arr => arr.reduce((m, x) => Math.max(m, x.id), 0) + 1;
 const key = b => b.id + "|" + b.date;
-const mine = b => b.driver && b.driver.id === ME.id;
+const mine = b => String(b.driver?.id ?? b.driver_id ?? "") === String(ME.id);
 const sameDay = (s, d = new Date()) => new Date(s).toDateString() === d.toDateString();
 const paid = b => S.payments.find(p => p.bookingId === b.id);
+const paymentMethod = b => {
+  const p = paid(b);
+  return p?.method || b.payment_method || b.paymentMethod || "Not selected";
+};
 const mins = d => Math.max(0, Math.round((Date.now() - new Date(d)) / 60000));
 /* passenger profile photo (saved by the rider app on the same device) */
 const photo = () => { try { return JSON.parse(localStorage.getItem("sabay_rider_profile") || "null")?.photo || ""; } catch (e) { return ""; } };
@@ -356,20 +498,31 @@ const pStyle = () => { const p = photo(); return p ? ` style="background-image:u
 
 /* ---------- chat + unread ---------- */
 const SEEN = "sabay_driver_seen_msg";
-const chatMsgs = () => S.messages.filter(m => m.from === "user" || m.from === "rider");
-const seenId = () => +localStorage.getItem(SEEN) || 0;
-const markSeen = () => localStorage.setItem(SEEN, S.messages.filter(x => x.from === "user").reduce((a, x) => Math.max(a, x.id), 0));
-const unreadChat = () => S.messages.filter(m => m.from === "user" && m.id > seenId()).length;
-if (localStorage.getItem(SEEN) === null) markSeen();
-const passengerName = () => {
-  const b = S.bookings.find(x => mine(x) && (x.status === "Accepted" || x.status === "Ongoing"))
-    || S.bookings.filter(mine).sort((a, b) => b.date.localeCompare(a.date))[0];
-  return b ? (b.passenger || "Passenger") : null;
+let selectedConversationId = "";
+const conversationId = b => `CONV-${b.id}-${b.rider_id || "rider"}-${b.driver_id || b.driver?.id || ME.id}`;
+const messageId = () => "MSG-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 9).toUpperCase();
+const messageKey = m => String(m.message_id || `legacy-${m.id || ""}-${m.from || ""}-${m.date || ""}`);
+const applyDeletedMessages = () => { const gone = new Set((S.deleted_message_ids || []).map(String)); S.messages = (S.messages || []).filter(m => !gone.has(messageKey(m))); };
+applyDeletedMessages();
+const conversations = () => {
+  const deleted = new Set((S.deleted_conversation_ids || []).map(String));
+  return S.bookings
+    .filter(b => mine(b) && ["Accepted", "Ongoing"].includes(b.status) && (b.driver_id || b.driver?.id))
+    .map(b => ({ booking:b, id:conversationId(b) }))
+    .filter(c => !deleted.has(String(c.id)))
+    .sort((a,b) => String(b.booking.date).localeCompare(String(a.booking.date)));
 };
+const selectedConversation = () => conversations().find(c => c.id === selectedConversationId) || conversations()[0] || null;
+const chatMsgs = () => { const c = selectedConversation(); return c ? S.messages.filter(m => m.conversation_id === c.id) : []; };
+const seenId = () => +localStorage.getItem(SEEN) || 0;
+const markSeen = () => localStorage.setItem(SEEN, S.messages.filter(x => x.from === "user" && x.conversation_id === selectedConversation()?.id).reduce((a, x) => Math.max(a, x.id || 0), 0));
+const unreadChat = () => S.messages.filter(m => m.from === "user" && conversations().some(c => c.id === m.conversation_id) && m.id > seenId()).length;
+if (localStorage.getItem(SEEN) === null) markSeen();
+const passengerName = () => selectedConversation()?.booking.passenger || "Passenger";
 
 /* ---------- notifications (built from shared data) ---------- */
 function notifs() {
-  const a = [], clr = loadSet(NCLR);
+  const a = [], clr = new Set([...(S.deleted_notification_ids || []).map(String), ...loadSet(NCLR)]);
   S.bookings.filter(mine).forEach(b => {
     if (b.status === "Completed") a.push({ id: "done-" + b.id, t: "Trip completed", x: `${b.pickup} to ${b.dest} · ${peso(b.fare)}`, d: b.doneAt || b.date, ic: "check" });
     if (b.status === "Cancelled") a.push({ id: "can-" + b.id, t: "Ride cancelled", x: `${b.passenger || "Passenger"} cancelled ride #${b.id}.`, d: b.date, ic: "x" });
@@ -432,14 +585,59 @@ function mutate(fn) {
   if (result === false) { render(); return false; }
   localStorage.setItem(KEY, JSON.stringify(S));
   raw = localStorage.getItem(KEY);
+  fetch(window.location.pathname + "?action=state", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ state: S })
+  }).then(r => { if (!r.ok) throw new Error("save"); return r.json(); })
+    .then(data => { if (!data.ok) throw new Error("save"); return loadFromDatabase(); })
+    .catch(() => toast("Could not save changes to the database. Check MySQL and db_connect.php.", true));
   render();
   return true;
 }
+async function loadFromDatabase() {
+  try {
+    const r = await fetch(window.location.pathname + "?action=state", { cache: "no-store" });
+    if (r.status === 401) { location.href = "index.php"; return; }
+    if (!r.ok) throw new Error("load");
+    const data = await r.json();
+    if (data.ok && data.state) {
+      const previousBookings = S.bookings || [];
+      const incomingBookings = Array.isArray(data.state.bookings) ? data.state.bookings : [];
+      const newlyCancelled = incomingBookings.filter(b => {
+        if (!b || b.status !== "Cancelled") return false;
+        const old = previousBookings.find(x => String(x.id) === String(b.id));
+        const assignedDriver = old?.driver?.id ?? old?.driver_id ?? b.driver?.id ?? b.driver_id ?? "";
+        return !!old && String(assignedDriver) === String(ME.id) && old.status !== "Cancelled";
+      });
+      S = { ...empty(), ...data.state };
+      localStorage.setItem(KEY, JSON.stringify(S));
+      raw = localStorage.getItem(KEY);
+      if (newlyCancelled.length) {
+        const b = newlyCancelled[0];
+        const alertText = `${b.passenger || "The rider"} cancelled booking #${b.id}.`;
+        toast(alertText, true);
+        beep();
+        notify("Booking cancelled by rider", alertText);
+      }
+      render();
+    }
+  } catch (e) { console.warn(e); }
+}
+
 
 /* Driver messages are saved to the shared store so the rider app receives them */
-const say = (s, text) => s.messages.push({
-  id: nextId(s.messages), from: "rider", name: ME.name, text, date: new Date().toISOString()
-});
+const say = (s, text, booking = null) => {
+  const b = booking || s.bookings.find(x => mine(x) && (x.status === "Accepted" || x.status === "Ongoing"));
+  if (!b || !["Accepted", "Ongoing"].includes(b.status)) return false;
+  const convId = conversationId(b);
+  s.messages.push({
+    id: nextId(s.messages), message_id: messageId(), conversation_id: convId,
+    booking_id: b.id, rider_id: String(b.rider_id || ""), driver_id: String(ME.id),
+    from: "rider", name: ME.name, text, date: new Date().toISOString()
+  });
+  selectedConversationId = convId;
+  return true;
+};
 
 const myActive = () => S.bookings.find(b => mine(b) && (b.status === "Accepted" || b.status === "Ongoing"));
 const requests = () => S.bookings
@@ -547,26 +745,28 @@ function renderMessages() {
   $("sdChats").hidden = !unC;
   $("sdNotifs").hidden = !unN;
   $("clearN").hidden = !(seg === "notifs" && list.length);
+  $("clearChats").hidden = !(seg === "chats" && conversations().length);
   $("msgDot").hidden = !(unC + unN);
   $("msgDot").textContent = unC + unN;
 
   if (seg === "chats") {
-    const msgs = chatMsgs(), pName = passengerName();
-    if (!pName && !msgs.length) {
+    const chats = conversations();
+    if (!chats.length) {
       $("mlist").innerHTML = '<div class="mempty">No chats yet.<br>Accept a ride to start chatting with your passenger.</div>';
       return;
     }
-    const last = msgs[msgs.length - 1];
-    const name = pName || (last && last.name) || "Passenger";
-    const prev = last ? (last.from === "rider" ? "You: " : "") + last.text : "Say hi to your passenger";
-    $("mlist").innerHTML = `
-      <div class="mrow ${unC ? "un" : ""}" data-go="chat" role="button" tabindex="0">
+    $("mlist").innerHTML = chats.map(c => {
+      const msgs = S.messages.filter(m => m.conversation_id === c.id);
+      const last = msgs[msgs.length - 1];
+      const name = c.booking.passenger || "Passenger";
+      const unread = msgs.some(m => m.from === "user" && m.id > seenId());
+      const prev = last ? (last.from === "rider" ? "You: " : "") + last.text : `Ride #${c.booking.id} · Start conversation`;
+      return `<div class="mrow ${unread ? "un" : ""}" data-go="chat" data-conv="${esc(c.id)}" role="group" tabindex="0">
         <div class="mic"${pStyle()}>${photo() ? "" : esc(name[0].toUpperCase())}</div>
-        <div class="mtx">
-          <div class="mt"><b>${esc(name)}</b>${last ? `<span>${shortD(last.date)}</span>` : ""}</div>
-          <div class="mp"><p>${esc(prev)}</p>${unC ? '<i class="rd"></i>' : ""}</div>
-        </div>
-      </div>`;
+        <div class="mtx"><div class="mt"><b>${esc(name)} · Ride #${esc(c.booking.id)}</b>${last ? `<span>${shortD(last.date)}</span>` : ""}</div>
+        <div class="mp"><p>${esc(prev)}</p>${unread ? '<i class="rd"></i>' : ""}</div></div>
+        <button type="button" class="item-delete" data-delete-conversation="${esc(c.id)}" aria-label="Delete chat with ${esc(name)}" title="Delete chat">Delete</button></div>`;
+    }).join("");
   } else {
     $("mlist").innerHTML = list.length ? list.map(n => {
       const un = !rd.has(n.id);
@@ -577,25 +777,28 @@ function renderMessages() {
           <div class="mt"><b>${esc(n.t)}</b><span>${shortD(n.d)}</span></div>
           <div class="mp"><p>${esc(n.x)}</p>${un ? '<i class="rd"></i>' : ""}</div>
         </div>
+        <button type="button" class="item-delete" data-delete-notification="${esc(n.id)}" aria-label="Delete notification: ${esc(n.t)}" title="Delete notification">Delete</button>
       </div>`;
     }).join("") : '<div class="mempty">No notifications.</div>';
   }
 }
 
 function renderChat() {
+  const conversation = selectedConversation();
   const pName = passengerName() || "Passenger";
   const ph = photo();
   $("chatAv").textContent = ph ? "" : pName[0].toUpperCase();
   $("chatAv").style.backgroundImage = ph ? `url('${ph}')` : "";
   $("chatAv").style.backgroundSize = "cover";
   $("chatAv").style.backgroundPosition = "center";
-  $("chatName").textContent = pName;
+  $("chatName").textContent = conversation ? `${pName} · Ride #${conversation.booking.id}` : pName;
   const msgs = chatMsgs();
   $("chat").innerHTML = msgs.length
     ? msgs.map(m => `
       <div class="bubble ${m.from === "rider" ? "me" : ""}">
-        ${esc(m.text)}
+        <div>${esc(m.text)}</div>
         <small>${m.from === "rider" ? "You" : esc(m.name || pName)} · ${fmt(m.date)}</small>
+        <button type="button" class="chat-delete" data-delete-message="${esc(messageKey(m))}" aria-label="Delete message" title="Delete message">Delete</button>
       </div>`).join("")
     : '<div class="empty">No messages yet. Say hi.</div>';
   $("chat").scrollTop = $("chat").scrollHeight;
@@ -660,6 +863,7 @@ function render() {
           ${tl(a.pickup, a.dest)}
           <div class="infos">
             <span>${IC.route}${distText(a)}</span>
+            <span>Payment: ${esc(paymentMethod(a))}</span>
             ${a.schedule ? `<span>${IC.clock}${fmt(a.schedule)}</span>` : ""}
           </div>
           <div class="row"><a class="btn ghost grow" href="${mapsLink(a)}" target="_blank" rel="noopener" data-act="navigate" data-id="${a.id}">${IC.nav}Navigate</a></div>
@@ -684,6 +888,7 @@ function render() {
           </div>
           ${tl(b.pickup, b.dest)}
           <div class="meta">${esc(b.passenger || "Passenger")} · #${b.id}</div>
+          <div class="meta">Payment method: <b>${esc(paymentMethod(b))}</b></div>
           ${b.schedule ? `<span class="tag" style="margin-top:6px">Scheduled ${fmt(b.schedule)}</span>` : ""}
           <div class="row">
             <button class="btn grow" data-act="accept" data-id="${b.id}"${a ? " disabled style='opacity:.5'" : ""}>Accept ride</button>
@@ -734,23 +939,77 @@ function render() {
 document.querySelectorAll("[data-seg]").forEach(b => b.addEventListener("click", () => { seg = b.dataset.seg; renderMessages(); }));
 
 $("mlist").addEventListener("click", e => {
+  const deleteChat = e.target.closest("[data-delete-conversation]");
+  if (deleteChat) {
+    e.stopPropagation();
+    const id = String(deleteChat.dataset.deleteConversation || "");
+    if (!id || !confirm("Delete this chat? Its messages will be removed from both rider and driver dashboards.")) return;
+    mutate(state => {
+      state.deleted_conversation_ids = Array.isArray(state.deleted_conversation_ids) ? state.deleted_conversation_ids : [];
+      if (!state.deleted_conversation_ids.includes(id)) state.deleted_conversation_ids.push(id);
+      state.deleted_message_ids = Array.isArray(state.deleted_message_ids) ? state.deleted_message_ids : [];
+      const related = (state.messages || []).filter(m => String(m.conversation_id) === id);
+      related.forEach(m => {
+        const mid = messageKey(m);
+        if (!state.deleted_message_ids.includes(mid)) state.deleted_message_ids.push(mid);
+      });
+      state.messages = (state.messages || []).filter(m => String(m.conversation_id) !== id);
+    });
+    renderMessages();
+    return;
+  }
+  const deleteNotification = e.target.closest("[data-delete-notification]");
+  if (deleteNotification) {
+    e.stopPropagation();
+    const id = String(deleteNotification.dataset.deleteNotification || "");
+    if (!id || !confirm("Delete this notification?")) return;
+    mutate(state => {
+      state.deleted_notification_ids = Array.isArray(state.deleted_notification_ids) ? state.deleted_notification_ids : [];
+      if (!state.deleted_notification_ids.map(String).includes(id)) state.deleted_notification_ids.push(id);
+    });
+    renderMessages();
+    return;
+  }
   const row = e.target.closest(".mrow");
   if (!row) return;
-  if (row.dataset.go === "chat") { location.hash = "#chat"; return; }
+  if (row.dataset.go === "chat") { selectedConversationId = row.dataset.conv || ""; markSeen(); location.hash = "#chat"; renderChat(); return; }
   if (row.dataset.nid) {
     const r = loadSet(NREAD); r.add(row.dataset.nid); saveSet(NREAD, r);
     renderMessages();
   }
 });
 $("mlist").addEventListener("keydown", e => {
-  if (e.key === "Enter" && e.target.dataset.go === "chat") location.hash = "#chat";
+  if ((e.key === "Enter" || e.key === " ") && e.target.dataset.go === "chat") { e.preventDefault(); selectedConversationId = e.target.dataset.conv || ""; markSeen(); location.hash = "#chat"; renderChat(); }
 });
 
 $("clearN").addEventListener("click", () => {
   if (!confirm("Clear all notifications?")) return;
-  const c = loadSet(NCLR);
-  notifs().forEach(n => c.add(n.id));
-  saveSet(NCLR, c);
+  const ids = notifs().map(n => String(n.id));
+  mutate(state => {
+    state.deleted_notification_ids = Array.isArray(state.deleted_notification_ids) ? state.deleted_notification_ids : [];
+    ids.forEach(id => {
+      if (!state.deleted_notification_ids.map(String).includes(id)) state.deleted_notification_ids.push(id);
+    });
+  });
+  renderMessages();
+});
+
+$("clearChats").addEventListener("click", () => {
+  if (!conversations().length && !(S.messages || []).length) return;
+  if (!confirm("Delete all chats? Messages will be removed from both rider and driver dashboards.")) return;
+  mutate(s => {
+    s.deleted_message_ids = Array.isArray(s.deleted_message_ids) ? s.deleted_message_ids : [];
+    s.deleted_conversation_ids = Array.isArray(s.deleted_conversation_ids) ? s.deleted_conversation_ids : [];
+    for (const c of conversations()) {
+      const id = String(c.id);
+      if (!s.deleted_conversation_ids.includes(id)) s.deleted_conversation_ids.push(id);
+    }
+    for (const m of (s.messages || [])) {
+      const id = messageKey(m);
+      if (!s.deleted_message_ids.includes(id)) s.deleted_message_ids.push(id);
+    }
+    s.messages = [];
+  });
   renderMessages();
 });
 
@@ -802,7 +1061,8 @@ $("accForm").addEventListener("submit", ev => {
   /* keep the passenger's ride card up to date */
   mutate(s => {
     s.bookings.filter(b => mine(b) && (b.status === "Accepted" || b.status === "Ongoing"))
-      .forEach(b => { b.driver = { ...b.driver, name, plate, phone: contact }; });
+      .forEach(b => { b.driver = { ...b.driver, name, plate, phone: contact };
+      b.driver_name = name; b.driver_plate = plate; b.driver_phone = contact; });
   });
   toast("Profile updated.");
 });
@@ -850,7 +1110,7 @@ document.addEventListener("click", ev => {
           b.navSent = { ...(b.navSent || {}), [b.status]: true };
           say(s, b.status === "Accepted"
             ? `Hi${b.passenger ? " " + b.passenger : ""}! I'm currently on my way to pick you up at ${b.pickup}. ${ME.name} · ${ME.plate}`
-            : `We're currently on our way to ${b.dest}. Sit tight!`);
+            : `We're currently on our way to ${b.dest}. Sit tight!`, b);
         }), 60);
       }
       break;
@@ -862,7 +1122,12 @@ document.addEventListener("click", ev => {
       if (mutate(s => {
         const b = s.bookings.find(x => x.id === id);
         if (!b || b.status !== "Pending" || b.driver) { toast("That ride is no longer available.", true); return false; }
-        Object.assign(b, { status: "Accepted", driver: { id: ME.id, name: ME.name, plate: ME.plate, phone: ME.contact }, since: Date.now() });
+        Object.assign(b, {
+          status: "Accepted",
+          driver: { id: ME.id, name: ME.name, plate: ME.plate, phone: ME.contact },
+          driver_id: ME.id, driver_name: ME.name, driver_plate: ME.plate, driver_phone: ME.contact,
+          since: Date.now()
+        });
       })) toast("Ride accepted. Head to the pickup.");
       break;
 
@@ -878,7 +1143,7 @@ document.addEventListener("click", ev => {
         const b = s.bookings.find(x => x.id === id && mine(x));
         if (!b || b.status !== "Accepted") return false;
         b.status = "Ongoing"; b.since = Date.now();
-        say(s, `I've picked you up. We're now heading to ${b.dest}.`);
+        say(s, `I've picked you up. We're now heading to ${b.dest}.`, b);
       })) toast("Trip started.");
       break;
 
@@ -888,8 +1153,12 @@ document.addEventListener("click", ev => {
         const b = s.bookings.find(x => x.id === id && mine(x));
         if (!b || b.status !== "Accepted") return false;
         skipped.add(key(b)); saveSet("sabay_driver_skipped", skipped);
-        b.status = "Pending"; delete b.driver; delete b.since; delete b.navSent;
-        say(s, `Sorry, I had to release your ride. We're finding you another driver. – ${ME.name}`);
+        b.status = "Pending";
+        b.released_at = Date.now();
+        delete b.driver; delete b.driver_id; delete b.driver_name;
+        delete b.driver_plate; delete b.driver_phone;
+        delete b.since; delete b.navSent;
+        say(s, `Sorry, I had to release your ride. We're finding you another driver. – ${ME.name}`, b);
       });
       toast("Ride released.");
       break;
@@ -901,11 +1170,26 @@ document.addEventListener("click", ev => {
         const b = s.bookings.find(x => x.id === id && mine(x));
         if (!b || b.status !== "Ongoing") return false;
         b.status = "Completed"; b.fare = fare; b.doneAt = new Date().toISOString();
-        say(s, `Trip completed. Total fare: ${peso(fare)}. Salamat po!`);
+        say(s, `Trip completed. Total fare: ${peso(fare)}. Salamat po!`, b);
       })) { delete draft[id]; toast("Trip completed. " + peso(fare) + " earned."); }
       break;
     }
   }
+});
+
+/* Delete a chat message for both rider and driver */
+$("chat").addEventListener("click", e => {
+  const button = e.target.closest("[data-delete-message]");
+  if (!button) return;
+  const id = String(button.dataset.deleteMessage || "");
+  if (!id) return;
+  if (!confirm("Delete this message? It will be removed from both chat dashboards.")) return;
+  mutate(s => {
+    s.deleted_message_ids = Array.isArray(s.deleted_message_ids) ? s.deleted_message_ids : [];
+    if (!s.deleted_message_ids.includes(id)) s.deleted_message_ids.push(id);
+    s.messages = (s.messages || []).filter(m => messageKey(m) !== id);
+  });
+  renderChat();
 });
 
 /* Send message to rider */
@@ -913,7 +1197,12 @@ $("chatForm").addEventListener("submit", ev => {
   ev.preventDefault();
   const text = $("chatText").value.trim();
   if (!text) return toast("Type a message first.", true);
-  mutate(s => say(s, text));
+  const conversation = selectedConversation();
+  if (!conversation || !["Accepted", "Ongoing"].includes(conversation.booking.status)) return toast("You can message the rider after the ride is accepted.", true);
+  mutate(s => {
+    s.deleted_conversation_ids = (s.deleted_conversation_ids || []).filter(id => String(id) !== String(conversation.id));
+    say(s, text, s.bookings.find(b => b.id === conversation.booking.id && mine(b)));
+  });
   $("chatForm").reset();
 });
 $("chatText").addEventListener("keydown", e => {
@@ -938,7 +1227,7 @@ function sync() {
   }
 
   const last = S.messages[S.messages.length - 1];
-  if (S.messages.length > msgs && last && last.from === "user") {
+  if (S.messages.length > msgs && last && last.from === "user" && conversations().some(c => c.id === last.conversation_id)) {
     if (location.hash === "#chat") {
       markSeen();
     } else {
@@ -952,6 +1241,8 @@ function sync() {
 }
 window.addEventListener("storage", e => { if (e.key === KEY) sync(); if (e.key === "sabay_rider_profile") render(); });
 setInterval(sync, 1000);
+setInterval(loadFromDatabase, 3000);
+loadFromDatabase();
 setInterval(render, 30000);
 
 /* ---------- Navigation ---------- */

@@ -1,3 +1,196 @@
+<?php
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
+
+session_start();
+require_once __DIR__ . "/db_connect.php";
+
+$loginError = "";
+$signupError = "";
+$success = "";
+$activeMode = "login";
+
+// ==============================
+// LOGIN
+// ==============================
+if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["login"])) {
+
+    $account = trim($_POST["lEmail"] ?? "");
+    $password = $_POST["lPass"] ?? "";
+    $role = $_POST["login_role"] ?? "rider";
+
+    if (!in_array($role, ["rider", "driver"], true)) {
+        $role = "rider";
+    }
+
+    if (filter_var($account, FILTER_VALIDATE_EMAIL)) {
+        $account = strtolower($account);
+    } else {
+        $account = preg_replace('/[\s-]/', '', $account);
+    }
+
+    if ($account === "" || $password === "") {
+        $loginError = "Please complete all login fields.";
+    } else {
+
+        $stmt = $conn->prepare(
+            "SELECT user_id, full_name, email, contact_number, password, role
+             FROM users
+             WHERE (email = ? OR contact_number = ?) AND role = ?
+             LIMIT 1"
+        );
+
+        if (!$stmt) {
+            $loginError = "Unable to process login. Please try again.";
+        } else {
+
+            $stmt->bind_param("sss", $account, $account, $role);
+            $stmt->execute();
+            $result = $stmt->get_result();
+
+            if ($result && $result->num_rows === 1) {
+
+                $user = $result->fetch_assoc();
+
+                if (password_verify($password, $user["password"])) {
+
+                    session_regenerate_id(true);
+
+                    $_SESSION["user_id"] = $user["user_id"];
+                    $_SESSION["user_name"] = $user["full_name"];
+                    $_SESSION["user_email"] = $user["email"];
+                    $_SESSION["user_phone"] = $user["contact_number"];
+                    $_SESSION["user_role"] = $user["role"];
+
+                    $stmt->close();
+
+                    if ($user["role"] === "driver") {
+                        header("Location: driver_dashboard.php");
+                    } else {
+                        header("Location: rider_dashboard.php");
+                    }
+
+                    exit();
+
+                } else {
+                    $loginError = "Incorrect password.";
+                }
+
+            } else {
+                $loginError = "Account not found.";
+            }
+
+            $stmt->close();
+        }
+    }
+}
+
+
+// ==============================
+// SIGN UP
+// ==============================
+if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["signup"])) {
+
+    $activeMode = "signup";
+
+    $name = trim($_POST["sName"] ?? "");
+    $email = strtolower(trim($_POST["sEmail"] ?? ""));
+    $phone = preg_replace('/[\s-]/', '', $_POST["sPhone"] ?? "");
+    $password = $_POST["sPass"] ?? "";
+    $role = $_POST["signup_role"] ?? "rider";
+
+    if (!in_array($role, ["rider", "driver"], true)) {
+        $role = "rider";
+    }
+
+    if (
+        strlen($name) < 2 ||
+        !filter_var($email, FILTER_VALIDATE_EMAIL) ||
+        !preg_match('/^(\+?63|0)9\d{9}$/', $phone) ||
+        strlen($password) < 8 ||
+        !isset($_POST["terms"])
+    ) {
+
+        $signupError = "Please check your information and try again.";
+
+    } else {
+
+        $check = $conn->prepare(
+            "SELECT user_id FROM users
+             WHERE email = ? OR contact_number = ?
+             LIMIT 1"
+        );
+
+        if (!$check) {
+            $signupError = "Unable to check account information.";
+        } else {
+
+            $check->bind_param("ss", $email, $phone);
+            $check->execute();
+            $existing = $check->get_result();
+
+            if ($existing && $existing->num_rows > 0) {
+
+                $signupError = "Email or mobile number already registered.";
+
+            } else {
+
+                $baseUsername = preg_replace(
+                    '/[^a-zA-Z0-9_.]/',
+                    '',
+                    explode('@', $email)[0]
+                );
+
+                $baseUsername = substr($baseUsername, 0, 35);
+
+                if ($baseUsername === "") {
+                    $baseUsername = "sabayuser";
+                }
+
+                $username = $baseUsername . random_int(10000, 99999);
+
+                $hashedPassword = password_hash(
+                    $password,
+                    PASSWORD_DEFAULT
+                );
+
+                $stmt = $conn->prepare(
+                    "INSERT INTO users
+                    (full_name, username, password, contact_number, email, role)
+                    VALUES (?, ?, ?, ?, ?, ?)"
+                );
+
+                if (!$stmt) {
+                    $signupError = "Unable to process registration.";
+                } else {
+
+                    $stmt->bind_param(
+                        "ssssss",
+                        $name,
+                        $username,
+                        $hashedPassword,
+                        $phone,
+                        $email,
+                        $role
+                    );
+
+                    if ($stmt->execute()) {
+                        $success = "Registration successful! You can now log in.";
+                        $activeMode = "login";
+                    } else {
+                        $signupError = "Registration failed. Please try again.";
+                    }
+
+                    $stmt->close();
+                }
+            }
+
+            $check->close();
+        }
+    }
+}
+?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -75,7 +268,6 @@ h1 {
   margin:0 0 20px;
 }
 
-/* ---------- Role selector (Rider / Driver) ---------- */
 .role {
   display:grid;
   grid-template-columns:1fr 1fr;
@@ -477,7 +669,9 @@ input:focus {
 
 <body>
 
-<main class="card" id="card" data-mode="login" data-role="rider">
+<main class="card" id="card"
+      data-mode="<?= htmlspecialchars($activeMode) ?>"
+      data-role="rider">
 
   <section class="pane login">
     <h1>Welcome back</h1>
@@ -494,17 +688,27 @@ input:focus {
       </button>
     </div>
 
-    <form id="loginForm" novalidate>
+    <form id="loginForm" method="POST" action="">
+      <input type="hidden" name="login_role" id="loginRole" value="rider">
+
+      <?php if ($loginError): ?>
+        <p class="err"><?= htmlspecialchars($loginError) ?></p>
+      <?php endif; ?>
+
+      <?php if ($success): ?>
+        <p class="status"><?= htmlspecialchars($success) ?></p>
+      <?php endif; ?>
+
       <div class="field">
         <label for="lEmail">Mobile number or email</label>
-        <input type="text" id="lEmail" placeholder="0917 123 4567" autocomplete="username">
+        <input type="text" id="lEmail" name="lEmail" placeholder="0917 123 4567" autocomplete="username" required>
         <p class="err" id="lEmailErr"></p>
       </div>
 
       <div class="field">
         <label for="lPass">Password</label>
         <div class="input">
-          <input type="password" id="lPass" placeholder="Your password" autocomplete="current-password">
+          <input type="password" id="lPass" name="lPass" placeholder="Your password" autocomplete="current-password" required>
           <button type="button" class="toggle" data-target="lPass">Show</button>
         </div>
         <p class="err" id="lPassErr"></p>
@@ -517,7 +721,7 @@ input:focus {
         <button type="button" class="link" id="forgot">Forgot password?</button>
       </div>
 
-      <button class="btn" type="submit" id="loginBtn">Log in as Rider</button>
+      <button class="btn" type="submit" name="login" id="loginBtn">Log in as Rider</button>
       <p class="status" id="lStatus"></p>
     </form>
 
@@ -542,29 +746,35 @@ input:focus {
       </button>
     </div>
 
-    <form id="signupForm" novalidate>
+    <form id="signupForm" method="POST" action="">
+      <input type="hidden" name="signup_role" id="signupRole" value="rider">
+
+      <?php if ($signupError): ?>
+        <p class="err"><?= htmlspecialchars($signupError) ?></p>
+      <?php endif; ?>
+
       <div class="field">
         <label for="sName">Full name</label>
-        <input type="text" id="sName" placeholder="Your full name">
+        <input type="text" id="sName" name="sName" placeholder="Your full name" required>
         <p class="err" id="sNameErr"></p>
       </div>
 
       <div class="field">
         <label for="sEmail">Email</label>
-        <input type="email" id="sEmail" placeholder="you@example.com">
+        <input type="email" id="sEmail" name="sEmail" placeholder="you@example.com" required>
         <p class="err" id="sEmailErr"></p>
       </div>
 
       <div class="field">
         <label for="sPhone">Mobile number</label>
-        <input type="text" id="sPhone" placeholder="0917 123 4567" inputmode="tel">
+        <input type="text" id="sPhone" name="sPhone" placeholder="0917 123 4567" inputmode="tel" required>
         <p class="err" id="sPhoneErr"></p>
       </div>
 
       <div class="field">
         <label for="sPass">Password</label>
         <div class="input">
-          <input type="password" id="sPass" placeholder="At least 8 characters">
+          <input type="password" id="sPass" name="sPass" placeholder="At least 8 characters" required>
           <button type="button" class="toggle" data-target="sPass">Show</button>
         </div>
 
@@ -576,12 +786,12 @@ input:focus {
       </div>
 
       <label class="check" style="margin-bottom:15px">
-        <input type="checkbox" id="terms">
+        <input type="checkbox" id="terms" name="terms" value="1" required>
         I agree to the Terms and Privacy Policy.
       </label>
       <p class="err" id="termsErr"></p>
 
-      <button class="btn" type="submit" id="signupBtn">Create Rider account</button>
+      <button class="btn" type="submit" name="signup" id="signupBtn">Create Rider account</button>
       <p class="status" id="sStatus"></p>
     </form>
 
@@ -613,7 +823,7 @@ input:focus {
       </div>
     </div>
 
-    <div class="chip" id="chip">Rider arrives in 3 min</div>
+    <div class="chip" id="chip"></div>
 
     <img src="motorcycle.png" alt="SABAY motorcycle rider" class="motorcycle">
 
@@ -629,32 +839,38 @@ const card = $("card");
 const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const phoneRe = /^(\+?63|0)9\d{9}$/;
 
-/* ---------- Role (Rider / Driver) ---------- */
 const ROLES = {
   rider: {
     label: "Rider",
     loginSub: "Log in to book your next ride.",
     signupSub: "Sign up and ride SABAY in under a minute.",
-    chip: "Rider arrives in 3 min",
-    dashboard: "rider_dashboard.html"
+    dashboard: "rider_dashboard.php",
+    chip: "Book your next ride"
   },
   driver: {
     label: "Driver",
     loginSub: "Log in to start accepting rides.",
     signupSub: "Sign up and start earning with SABAY.",
-    chip: "New ride request nearby",
-    dashboard: "driver_dashboard.html"
+    dashboard: "driver_dashboard.php",
+    chip: "New ride request nearby"
   }
 };
 
 function setRole(role) {
   if (!ROLES[role]) role = "rider";
+
   const r = ROLES[role];
 
   card.dataset.role = role;
 
+  $("loginRole").value = role;
+  $("signupRole").value = role;
+
   document.querySelectorAll(".role-btn").forEach(btn => {
-    btn.setAttribute("aria-checked", btn.dataset.role === role ? "true" : "false");
+    btn.setAttribute(
+      "aria-checked",
+      btn.dataset.role === role ? "true" : "false"
+    );
   });
 
   document.querySelector('[data-sub="login"]').textContent = r.loginSub;
@@ -667,11 +883,13 @@ function setRole(role) {
 document.querySelectorAll(".role-btn").forEach(btn => {
   btn.addEventListener("click", () => setRole(btn.dataset.role));
 
-  // Arrow keys move between Rider / Driver, like a native radio group
   btn.addEventListener("keydown", e => {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+
     e.preventDefault();
+
     const next = card.dataset.role === "rider" ? "driver" : "rider";
+
     setRole(next);
     btn.parentElement.querySelector('[data-role="' + next + '"]').focus();
   });
@@ -679,6 +897,7 @@ document.querySelectorAll(".role-btn").forEach(btn => {
 
 function setMode(mode) {
   card.dataset.mode = mode;
+
   $("lStatus").textContent = "";
   $("sStatus").textContent = "";
 
@@ -695,13 +914,19 @@ document.querySelectorAll("[data-go]").forEach(button => {
   });
 });
 
-setMode(location.hash === "#signup" ? "signup" : "login");
-setRole("rider");
+setMode(<?= json_encode($activeMode) ?>);
+
+setRole(<?= json_encode(
+    $_POST["signup_role"] ??
+    $_POST["login_role"] ??
+    "rider"
+) ?>);
 
 document.querySelectorAll(".toggle").forEach(button => {
   button.addEventListener("click", () => {
     const input = $(button.dataset.target);
     const show = input.type === "password";
+
     input.type = show ? "text" : "password";
     button.textContent = show ? "Hide" : "Show";
   });
@@ -709,35 +934,25 @@ document.querySelectorAll(".toggle").forEach(button => {
 
 function validate(input, error, message) {
   error.textContent = message;
-  if (input) input.setAttribute("aria-invalid", message ? "true" : "false");
+
+  if (input) {
+    input.setAttribute("aria-invalid", message ? "true" : "false");
+  }
+
   return !message;
 }
 
-function goToDashboard(user, statusEl, text) {
-  const role = card.dataset.role;
-  try {
-    sessionStorage.setItem("sabay_demo_user", user);
-    sessionStorage.setItem("sabay_demo_role", role);
-  } catch (e) {}
-
-  statusEl.textContent = text.replace("{role}", ROLES[role].label.toLowerCase());
-
-  setTimeout(() => {
-    window.location.href = ROLES[role].dashboard;
-  }, 500);
-}
-
+// CLIENT-SIDE LOGIN VALIDATION
 $("loginForm").addEventListener("submit", event => {
-  event.preventDefault();
 
   const account = $("lEmail");
   const password = $("lPass");
-  const value = account.value.trim().replace(/[\s-]/g, "");
+  const value = account.value.trim();
 
   const validAccount = validate(
     account,
     $("lEmailErr"),
-    emailRe.test(value) || phoneRe.test(value)
+    emailRe.test(value) || phoneRe.test(value.replace(/[\s-]/g, ""))
       ? ""
       : "Enter a valid email or PH mobile number."
   );
@@ -748,18 +963,16 @@ $("loginForm").addEventListener("submit", event => {
     password.value ? "" : "Enter your password."
   );
 
-  if (validAccount && validPassword) {
-    goToDashboard(
-      account.value.trim(),
-      $("lStatus"),
-      "Login successful. Opening {role} dashboard..."
-    );
+  if (!validAccount || !validPassword) {
+    event.preventDefault();
   }
 });
 
+// PASSWORD STRENGTH METER
 const bars = document.querySelectorAll(".meter span");
 
 $("sPass").addEventListener("input", event => {
+
   const password = event.target.value;
   let score = 0;
 
@@ -771,7 +984,9 @@ $("sPass").addEventListener("input", event => {
   const colors = ["#E5603A", "#E8A33A", "#4FB2F0", "#2BB673"];
 
   bars.forEach((bar, index) => {
-    bar.style.background = index < score ? colors[score - 1] : "#BFDDF2";
+    bar.style.background = index < score
+      ? colors[score - 1]
+      : "#BFDDF2";
   });
 
   $("meterLabel").textContent = password
@@ -779,8 +994,8 @@ $("sPass").addEventListener("input", event => {
     : "Use 8+ characters with a number and symbol.";
 });
 
+// CLIENT-SIDE SIGNUP VALIDATION
 $("signupForm").addEventListener("submit", event => {
-  event.preventDefault();
 
   const name = $("sName");
   const email = $("sEmail");
@@ -788,28 +1003,51 @@ $("signupForm").addEventListener("submit", event => {
   const password = $("sPass");
 
   const results = [
-    validate(name, $("sNameErr"),
-      name.value.trim().length >= 2 ? "" : "Enter your full name."),
 
-    validate(email, $("sEmailErr"),
-      emailRe.test(email.value.trim()) ? "" : "Enter a valid email address."),
+    validate(
+      name,
+      $("sNameErr"),
+      name.value.trim().length >= 2
+        ? ""
+        : "Enter your full name."
+    ),
 
-    validate(phone, $("sPhoneErr"),
-      phoneRe.test(phone.value.replace(/[\s-]/g, "")) ? "" : "Enter a valid PH mobile number."),
+    validate(
+      email,
+      $("sEmailErr"),
+      emailRe.test(email.value.trim())
+        ? ""
+        : "Enter a valid email address."
+    ),
 
-    validate(password, $("sPassErr"),
-      password.value.length >= 8 ? "" : "Password must have at least 8 characters."),
+    validate(
+      phone,
+      $("sPhoneErr"),
+      phoneRe.test(phone.value.replace(/[\s-]/g, ""))
+        ? ""
+        : "Enter a valid PH mobile number."
+    ),
 
-    validate(null, $("termsErr"),
-      $("terms").checked ? "" : "Please accept the Terms and Privacy Policy.")
+    validate(
+      password,
+      $("sPassErr"),
+      password.value.length >= 8
+        ? ""
+        : "Password must have at least 8 characters."
+    ),
+
+    validate(
+      null,
+      $("termsErr"),
+      $("terms").checked
+        ? ""
+        : "Please accept the Terms and Privacy Policy."
+    )
+
   ];
 
-  if (results.every(Boolean)) {
-    goToDashboard(
-      name.value.trim(),
-      $("sStatus"),
-      "Account details validated. Opening {role} dashboard..."
-    );
+  if (!results.every(Boolean)) {
+    event.preventDefault();
   }
 });
 
